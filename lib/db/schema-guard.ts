@@ -4,10 +4,11 @@ import { isDenylistedTable } from "./denylist";
 
 /**
  * The opencode schemas oc-lens is verified against — project-docs/opencode-data-model.md
- * §0 (1.x, `session`/`message`/`part`) and §8 (2.x, `session_v2`/`session_message`).
- * A database upgraded from 1.x carries both and is read as one history.
+ * §0 (1.x, `session`/`message`/`part`) and §8 (2.x, `session_v2`/`session_message`,
+ * plus 2.4's `session_part`). A database upgraded from 1.x carries both and is
+ * read as one history.
  */
-export const schemaVersion = "opencode-1.17.7+2.1.4";
+export const schemaVersion = "opencode-1.17.7+2.4.1";
 
 export interface SchemaMismatch {
   table: string;
@@ -91,6 +92,12 @@ const V2_TABLES: ExpectedTable[] = [
   { table: "session_message", columns: ["id", "session_id", "type", "seq", "time_created", "time_updated", "data"] },
 ];
 
+// opencode 2.4+: assistant content moved out of `session_message.data.content`
+// into one row per item (data-model §8.8). Optional — 2.0–2.3 databases do not
+// have it — but when it exists the canonical layer joins on these columns, so
+// a changed envelope must be refused rather than silently read as "no content".
+const V2_PART_TABLE: ExpectedTable = { table: "session_part", columns: ["message_id", "session_id", "ordinal", "data"] };
+
 interface TableInfoRow {
   name: string;
 }
@@ -147,6 +154,7 @@ function firstMismatch(db: DatabaseSync, tables: readonly ExpectedTable[]): Sche
 export function checkSchema(db: DatabaseSync): SchemaMismatch | null {
   const hasV2 = tableExists(db, "session_v2");
   const hasLegacy = tableExists(db, "session");
-  const tables = [PROJECT_TABLE, ...(hasV2 ? V2_TABLES : []), ...(hasLegacy || !hasV2 ? V1_TABLES : [])];
+  const hasParts = hasV2 && tableExists(db, "session_part");
+  const tables = [PROJECT_TABLE, ...(hasV2 ? V2_TABLES : []), ...(hasParts ? [V2_PART_TABLE] : []), ...(hasLegacy || !hasV2 ? V1_TABLES : [])];
   return firstMismatch(db, tables);
 }

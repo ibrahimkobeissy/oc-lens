@@ -34,6 +34,13 @@ import type { DatabaseSync } from "node:sqlite";
  *   `todo` table; for 2.x sessions the list is derived from the session's last
  *   completed `todowrite` call.
  *
+ * Where an assistant step's content lives depends on the opencode version that
+ * wrote it (data-model §8.8): up to 2.3 it is the `content` array inside
+ * `session_message.data`; from 2.4.0 opencode writes each item as its own
+ * `session_part` row and leaves `content` empty. The items have the same shape
+ * in both places, so `oc_lens_v2_content` unions the two into one stream and
+ * every projection below reads that instead of the array.
+ *
  * Lifecycle records (`system`, `idle`, `agent-switched`, …) are not messages and
  * are not projected into `message` — they would inflate message counts that
  * mean "user/assistant turns" in 1.x. Replay reads them separately through the
@@ -68,6 +75,24 @@ export function detectGeneration(db: DatabaseSync): DbGeneration {
 const V2_SESSION_SELECT = `SELECT ${SESSION_COLUMNS.map((column) => column === "title"
   ? "COALESCE(title, 'New session - ' || strftime('%Y-%m-%dT%H:%M:%fZ', time_created / 1000.0, 'unixepoch')) AS title"
   : column).join(", ")} FROM main.session_v2`;
+
+/**
+ * Every assistant step's content items, one row each, in transcript order —
+ * from whichever place opencode stored them (data-model §8.8). Per message, the
+ * in-row `content` array wins whenever it is non-empty: opencode 2.4's own
+ * `session import` still writes content in-row, so a 2.4 database holds both
+ * layouts side by side, and a message is never read from both.
+ */
+function v2ContentSql(sessionPart: boolean): string {
+  const inRow = `SELECT r.id AS message_id, r.session_id, r.seq, r.time_created, r.time_updated, c.key AS idx, c.value AS value
+FROM oc_lens_v2_rows r, json_each(r.data, '$.content') c WHERE r.type = 'assistant'`;
+  if (!sessionPart) return inRow;
+  return `${inRow}
+UNION ALL
+SELECT r.id, r.session_id, r.seq, r.time_created, r.time_updated, p.ordinal, p.data
+FROM oc_lens_v2_rows r JOIN main.session_part p ON p.message_id = r.id
+WHERE r.type = 'assistant' AND COALESCE(json_array_length(r.data, '$.content'), 0) = 0`;
+}
 
 function v2RowsSql(generation: Exclude<DbGeneration, "v1">): string {
   const base = "SELECT sm.id, sm.session_id, sm.type, sm.seq, sm.time_created, sm.time_updated, sm.data FROM main.session_message sm";
@@ -144,7 +169,7 @@ const V2_PART_SQL = `
 SELECT r.id || '.0' AS id, r.id AS message_id, r.session_id, r.time_created, r.time_updated, '{"type":"step-start"}' AS data
 FROM oc_lens_v2_rows r WHERE r.type = 'assistant'
 UNION ALL
-SELECT r.id || '.1-' || printf('%06d', c.key), r.id, r.session_id, r.time_created, r.time_updated,
+SELECT c.message_id || '.1-' || printf('%06d', c.idx), c.message_id, c.session_id, c.time_created, c.time_updated,
   CASE c.value ->> '$.type'
     WHEN 'text' THEN json_object('type', 'text', 'text', c.value ->> '$.text')
     WHEN 'reasoning' THEN json_patch('{}', json_object('type', 'reasoning', 'text', c.value ->> '$.text',
@@ -161,7 +186,7 @@ SELECT r.id || '.1-' || printf('%06d', c.key), r.id, r.session_id, r.time_create
         'time', json_object('start', COALESCE(c.value ->> '$.time.ran', c.value ->> '$.time.created'), 'end', c.value ->> '$.time.completed')))
     ELSE c.value
   END
-FROM oc_lens_v2_rows r, json_each(r.data, '$.content') c WHERE r.type = 'assistant'
+FROM oc_lens_v2_content c
 UNION ALL
 -- A step's snapshot diff is the 1.x \`patch\` part under a new name: a working-tree
 -- diff, not scoped to this session (data-model §5), so it renders as a labelled
@@ -196,13 +221,13 @@ SELECT r.id || '-summary.2', r.id || '-summary', r.session_id, r.time_created, r
 FROM oc_lens_v2_rows r WHERE r.type = 'compaction' AND r.data -> '$.tokens' IS NOT NULL`;
 
 function v2TodoSql(generation: Exclude<DbGeneration, "v1">): string {
-  const legacyGuard = generation === "mixed" ? "AND NOT EXISTS (SELECT 1 FROM main.todo lt WHERE lt.session_id = r.session_id)" : "";
+  const legacyGuard = generation === "mixed" ? "AND NOT EXISTS (SELECT 1 FROM main.todo lt WHERE lt.session_id = c.session_id)" : "";
   return `
 WITH calls AS (
-  SELECT r.session_id, r.seq, c.key AS idx, r.time_created, r.time_updated,
+  SELECT c.session_id, c.seq, c.idx, c.time_created, c.time_updated,
     COALESCE(c.value -> '$.state.metadata.todos', c.value -> '$.state.input.todos') AS todos
-  FROM oc_lens_v2_rows r, json_each(r.data, '$.content') c
-  WHERE r.type = 'assistant' AND c.value ->> '$.type' = 'tool' AND c.value ->> '$.name' = 'todowrite'
+  FROM oc_lens_v2_content c
+  WHERE c.value ->> '$.type' = 'tool' AND c.value ->> '$.name' = 'todowrite'
     AND c.value ->> '$.state.status' = 'completed' ${legacyGuard}
 ), latest AS (
   SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY seq DESC, idx DESC) AS rank FROM calls WHERE todos IS NOT NULL
@@ -237,8 +262,13 @@ const MATERIALISED = [
   { table: "oc_session_event", columns: "id, session_id, kind, seq, time_created, data", indexes: ["session_id"] },
 ] as const;
 
+export interface CanonicalOptions {
+  /** The database has opencode 2.4's `session_part` table (data-model §8.8). */
+  sessionPart?: boolean;
+}
+
 /** Statements that build the TEMP objects for `generation`. Empty for v1 — its tables are read directly. */
-export function canonicalViewSql(generation: DbGeneration): string[] {
+export function canonicalViewSql(generation: DbGeneration, options: CanonicalOptions = {}): string[] {
   if (generation === "v1") return [];
   const mixed = generation === "mixed";
   const sources: Record<(typeof MATERIALISED)[number]["table"], string> = {
@@ -249,6 +279,7 @@ export function canonicalViewSql(generation: DbGeneration): string[] {
   };
   return [
     `CREATE TEMP VIEW oc_lens_v2_rows AS ${v2RowsSql(generation)}`,
+    `CREATE TEMP VIEW oc_lens_v2_content AS ${v2ContentSql(options.sessionPart === true)}`,
     ...MATERIALISED.flatMap(({ table, columns, indexes }) => [
       `CREATE TEMP VIEW ${table}_src AS ${sources[table]}`,
       `CREATE TEMP TABLE ${table} AS SELECT ${columns} FROM ${table}_src WHERE 0`,
@@ -309,7 +340,8 @@ export function ensureCanonicalViews(db: DatabaseSync): DbGeneration {
     const generation = detectGeneration(db);
     if (generation !== "v1" && !tableExists(db, "temp", "oc_lens_v2_rows")) {
       db.exec("PRAGMA temp_store = MEMORY");
-      for (const statement of canonicalViewSql(generation)) db.exec(statement);
+      const sessionPart = tableExists(db, "main", "session_part");
+      for (const statement of canonicalViewSql(generation, { sessionPart })) db.exec(statement);
     }
     state = { generation, dataVersion: -1 };
     prepared.set(db, state);

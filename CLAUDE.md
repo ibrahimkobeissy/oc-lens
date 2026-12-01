@@ -6,7 +6,7 @@ A local-only, **read-only** analytics dashboard for opencode: reads `~/.local/sh
 
 ## Status
 
-oc-lens is published to npm; `npx oc-lens` runs it. It's verified against the database schemas produced by opencode 1.17.7 (`session`/`message`/`part`) and opencode 2.1.4 (`session_v2`/`session_message`), including 1.x databases upgraded to 2.x that hold both; a schema guard refuses to render against an incompatible schema rather than show wrong numbers. The commands below are real — run them.
+oc-lens is published to npm; `npx oc-lens` runs it. It's verified against the database schemas produced by opencode 1.17.7 (`session`/`message`/`part`) and opencode 2.1.4 (`session_v2`/`session_message`), opencode 2.4 (step content in `session_part`, data-model §8.8), including 1.x databases upgraded to 2.x that hold both; a schema guard refuses to render against an incompatible schema rather than show wrong numbers. The commands below are real — run them.
 
 **What matters most:** spotting where the model looped for nothing or burned tokens on failures — loop detection (`/loops`, `lib/loops/`, `lib/queries/loops.ts`, `lib/diagnostics/`) and the provider audit (`/audit`, `lib/queries/failures.ts`, `lib/queries/slow-starts.ts`). Rank new work against that.
 

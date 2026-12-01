@@ -144,9 +144,25 @@ function sessionInfo(row: SessionV2Row): SessionTransferInfo {
   };
 }
 
-function transferMessage(row: SessionMessageRow): SessionTransferMessage {
+interface SessionPartRow {
+  message_id: string;
+  data: string;
+}
+
+/**
+ * opencode 2.4 stores a step's content as `session_part` rows and leaves the
+ * row's `content` empty (data-model §8.8). Its own `session export` puts the
+ * items back in `content`, and its import accepts them there, so an empty
+ * array is refilled from the part rows, in `ordinal` order.
+ */
+function transferMessage(row: SessionMessageRow, parts: ReadonlyMap<string, JsonValue[]>): SessionTransferMessage {
   const data = parseJson(row.data);
   if (!isObject(data)) throw new UnreadableRow();
+  const stored = parts.get(row.id);
+  const content = data.content;
+  if (stored && (content === undefined || (Array.isArray(content) && content.length === 0))) {
+    return { ...data, content: stored, id: row.id, type: row.type };
+  }
   return { ...data, id: row.id, type: row.type };
 }
 
@@ -173,7 +189,15 @@ export function sessionTransfer(db: DatabaseSync, sessionId: string): SessionTra
 
   const rows = query<SessionMessageRow>(db, "SELECT id, type, data FROM main.session_message WHERE session_id = ? ORDER BY seq", [sessionId]);
   try {
-    return { ok: true, data: { info: sessionInfo(session), messages: rows.map(transferMessage) } };
+    const parts = new Map<string, JsonValue[]>();
+    if (tableExists(db, "session_part")) {
+      for (const part of query<SessionPartRow>(db, "SELECT message_id, data FROM main.session_part WHERE session_id = ? ORDER BY message_id, ordinal", [sessionId])) {
+        const items = parts.get(part.message_id) ?? [];
+        items.push(parseJson(part.data));
+        parts.set(part.message_id, items);
+      }
+    }
+    return { ok: true, data: { info: sessionInfo(session), messages: rows.map((row) => transferMessage(row, parts)) } };
   } catch (error) {
     if (error instanceof UnreadableRow) return { ok: false, reason: "unreadable" };
     throw error;

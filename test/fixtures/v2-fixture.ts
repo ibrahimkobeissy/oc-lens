@@ -17,6 +17,12 @@ import { DatabaseSync } from "node:sqlite";
  * both generations under the same ids, a migration-synthesised row inside it
  * that must not be counted, a continuation recorded only in 2.x, and a legacy
  * session the migration has not copied yet.
+ *
+ * `buildV24Fixture` is the same history as opencode 2.4 stores it (data-model
+ * §8.8): `session_part` (DDL copied verbatim from a database opencode 2.4.1
+ * created) holds the main session's step content, one row per item, while the
+ * child session keeps its content in-row the way 2.4's `session import` writes
+ * it. Every query must read it exactly as it reads `buildV2Fixture`.
  */
 
 export const V2_SCHEMA_SQL = `
@@ -52,6 +58,18 @@ CREATE TABLE \`credential\` (\`id\` text PRIMARY KEY, \`value\` text);
 CREATE UNIQUE INDEX \`session_message_session_seq_idx\` ON \`session_message\` (\`session_id\`,\`seq\`);
 CREATE INDEX \`session_message_session_type_seq_idx\` ON \`session_message\` (\`session_id\`,\`type\`,\`seq\`);
 CREATE INDEX \`session_v2_parent_idx\` ON \`session_v2\` (\`parent_id\`);
+`;
+
+/** opencode 2.4.1's `session_part` and its index, verbatim. */
+export const V24_SESSION_PART_SQL = `
+CREATE TABLE \`session_part\` (
+  \`message_id\` text NOT NULL, \`session_id\` text NOT NULL, \`ordinal\` integer NOT NULL, \`type\` text NOT NULL,
+  \`call_id\` text, \`time_created\` integer NOT NULL, \`time_updated\` integer NOT NULL, \`data\` text NOT NULL,
+  CONSTRAINT \`session_part_pk\` PRIMARY KEY(\`message_id\`, \`ordinal\`),
+  CONSTRAINT \`fk_session_part_message_id_session_message_id_fk\` FOREIGN KEY (\`message_id\`) REFERENCES \`session_message\`(\`id\`) ON DELETE CASCADE,
+  CONSTRAINT \`fk_session_part_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+);
+CREATE INDEX \`session_part_session_message_idx\` ON \`session_part\` (\`session_id\`,\`message_id\`,\`ordinal\`);
 `;
 
 const LEGACY_SCHEMA_SQL = `
@@ -162,13 +180,31 @@ function insertTranscript(db: DatabaseSync, sessionId: string, rows: Row[], firs
   rows.forEach((row, index) => stmt.run(row.id, sessionId, row.type, firstSeq + index, row.time, row.time, JSON.stringify(row.data)));
 }
 
-function populateV2(db: DatabaseSync): void {
+/**
+ * Writes a transcript the way opencode 2.4 does: each assistant content item
+ * becomes a `session_part` row (`ordinal` = its array index, `call_id` = a
+ * tool's `id`) and the row keeps `content: []`.
+ */
+function insertTranscriptAsParts(db: DatabaseSync, sessionId: string, rows: Row[]): void {
+  const part = db.prepare("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+  insertTranscript(db, sessionId, rows.map((row) => row.type === "assistant" ? { ...row, data: { ...row.data, content: [] } } : row));
+  for (const row of rows) {
+    if (row.type !== "assistant") continue;
+    (row.data.content as Record<string, unknown>[]).forEach((item, ordinal) => {
+      const created = (item.time as { created?: number } | undefined)?.created ?? row.time;
+      part.run(row.id, sessionId, ordinal, String(item.type), item.type === "tool" ? String(item.id) : null, created, created, JSON.stringify(item));
+    });
+  }
+}
+
+function populateV2(db: DatabaseSync, layout: "in-row" | "parts" = "in-row"): void {
   db.prepare("INSERT INTO project (id, worktree, vcs, name, time_created, time_updated, sandboxes) VALUES (?, ?, 'git', NULL, ?, ?, '[]')").run(V2_PROJECT_ID, "/w/alpha", V2_T0, V2_T0);
   db.prepare("INSERT INTO account (id, access_token) VALUES ('acc_1', 'fixture-secret-must-never-be-read')").run();
   insertSessionV2(db, { id: V2_MAIN_SESSION, title: "Fix the build", agent: "build", time: V2_T0, tokens: V2_MAIN_TOKENS });
   insertSessionV2(db, { id: V2_CHILD_SESSION, parentId: V2_MAIN_SESSION, title: null, agent: "explore", time: V2_T0 + 43 });
   insertSessionV2(db, { id: V2_UNTITLED_SESSION, title: null, agent: null, time: V2_T0 + 500 });
-  insertTranscript(db, V2_MAIN_SESSION, mainTranscript());
+  if (layout === "parts") insertTranscriptAsParts(db, V2_MAIN_SESSION, mainTranscript());
+  else insertTranscript(db, V2_MAIN_SESSION, mainTranscript());
   insertTranscript(db, V2_CHILD_SESSION, childTranscript());
 }
 
@@ -184,6 +220,15 @@ export function buildV2Fixture(path: string): void {
   const db = create(path, V2_SCHEMA_SQL);
   db.exec("BEGIN");
   populateV2(db);
+  db.exec("COMMIT");
+  db.close();
+}
+
+/** The `buildV2Fixture` history as opencode 2.4 stores it: main session in `session_part`, child session in-row. */
+export function buildV24Fixture(path: string): void {
+  const db = create(path, V2_SCHEMA_SQL + V24_SESSION_PART_SQL);
+  db.exec("BEGIN");
+  populateV2(db, "parts");
   db.exec("COMMIT");
   db.close();
 }

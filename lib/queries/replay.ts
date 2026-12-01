@@ -65,6 +65,32 @@ export function sessionEventTurn(event: SessionEventRow, warnings: OcWarning[]):
   return { messageId: event.id, role: "event", agent: null, timeCreated: event.time_created, timeCompleted: null, durationMs: null, tokens: null, cost: UNPRICED, parts: [{ id: event.id, data: decoded.value }] };
 }
 
+/** Parts that only mark a step's boundaries or its workspace snapshot — not anything the model said or did. */
+const STRUCTURAL_PARTS = new Set(["step-start", "step-finish", "patch"]);
+const CONTENT_MISSING_MIN_STEPS = 2;
+
+/**
+ * A tripwire for opencode moving transcripts somewhere oc-lens does not read.
+ * One finished step with output but no content does happen (1 in ~4,000 on the
+ * maintainer's database). A session where *every* output-producing step is
+ * empty does not — it is what opencode 2.4's move to `session_part` looked like
+ * before oc-lens read that table (data-model §8.8). Without this, such a session
+ * renders as blank turns and reports zero tool calls, with no sign anything is wrong.
+ * Compaction summaries are left out: 2.x stores them in their own field, so
+ * they stay readable even when step content is not.
+ */
+export function contentMissingWarning(turns: readonly ReplayTurn[]): OcWarning | null {
+  const assistant = turns.filter((turn) => turn.role === "assistant" && turn.agent !== "compaction");
+  if (assistant.some((turn) => turn.parts.some((part) => !STRUCTURAL_PARTS.has(part.data.type)))) return null;
+  const producing = assistant.filter((turn) => (turn.tokens?.output ?? 0) > 0).length;
+  if (producing < CONTENT_MISSING_MIN_STEPS) return null;
+  return {
+    code: "transcript-content-missing",
+    message: `opencode recorded output for ${producing} steps in this session, but oc-lens found none of their content. This opencode version may store transcripts somewhere oc-lens does not read yet, so tool, loop, and failure figures for this session are incomplete.`,
+    count: producing,
+  };
+}
+
 export function getReplay(db: DatabaseSync, sessionId: string, mcpServers: string[] = [], pricing?: PricingConfig): ReplayQueryResult<SessionReplay | null> {
   const session = loadSession(db, sessionId);
   if (!session) return { data: null, warnings: [] };
@@ -100,6 +126,7 @@ export function getReplay(db: DatabaseSync, sessionId: string, mcpServers: strin
     for (const part of turn.parts) if (part.data.type === "step-finish" && part.data.tokens) add(accumulation, part.data.tokens);
     return { atTurnIndex, tokens: { ...accumulation } };
   });
+  const missing = contentMissingWarning(messageTurns); if (missing) warnings.push(missing);
   const sessionSummary = summary(db, session, messages, parts, mcpServers); warnings.push(...sessionSummary.warnings);
   const childIds = query<{ id: string }>(db, "SELECT id FROM session WHERE parent_id = ? ORDER BY time_created, id", [sessionId]).map((r) => r.id);
   return { data: { session: sessionSummary.value, parentId: session.parent_id, childIds, turns, tokenAccumulation }, warnings: mergeWarnings([warnings]) };
